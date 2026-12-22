@@ -1,0 +1,58 @@
+name: toolchain
+on: workflow_dispatch
+permissions:
+  contents: write
+env:
+  TGT: x86_64-delphinus-linux-gnu
+  BINUTILS: 2.47
+  GCC: 16.2.0
+  GLIBC: 2.44
+  LINUX: 7.3.10
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential bison flex texinfo gawk m4 xz-utils patch rsync libgmp-dev libmpfr-dev libmpc-dev gettext
+      - name: sources
+        run: |
+          mkdir -p ~/src && cd ~/src
+          get() { for u in "$@"; do curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --speed-limit 100000 --speed-time 30 -o "${u##*/}" "$u" && return 0; done; return 1; }
+          gnu() { get https://mirrors.edge.kernel.org/gnu/$1 https://mirror.csclub.uwaterloo.ca/gnu/$1 https://ftp.fau.de/gnu/$1; }
+          gnu binutils/binutils-$BINUTILS.tar.xz
+          gnu gcc/gcc-$GCC/gcc-$GCC.tar.xz
+          gnu glibc/glibc-$GLIBC.tar.xz
+          get https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$LINUX.tar.xz https://mirrors.edge.kernel.org/pub/linux/kernel/v7.x/linux-$LINUX.tar.xz
+          for f in *.tar.xz; do test $(stat -c%s $f) -gt 1000000 || { echo "BAD DOWNLOAD $f"; head -c 400 $f; exit 1; }; done
+          for f in *.tar.xz; do tar -xf $f; done
+      - name: build
+        run: |
+          set -e
+          export PREFIX=$HOME/out/delphinus-toolchain
+          export SYSROOT=$PREFIX/sysroot
+          export PATH=$PREFIX/bin:$PATH
+          mkdir -p $PREFIX $SYSROOT/usr/include ~/b/{bin,gcc1,glibc,gcc2}
+          cd ~/b/bin
+          ~/src/binutils-$BINUTILS/configure --prefix=$PREFIX --with-sysroot=$SYSROOT --target=$TGT --disable-nls --disable-werror --disable-gprofng
+          make -j$(nproc) && make install-strip
+          cd ~/src/linux-$LINUX
+          make ARCH=x86_64 INSTALL_HDR_PATH=$SYSROOT/usr headers_install
+          cd ~/b/gcc1
+          ~/src/gcc-$GCC/configure --target=$TGT --prefix=$PREFIX --with-sysroot=$SYSROOT --with-newlib --without-headers --with-glibc-version=$GLIBC --enable-default-pie --enable-default-ssp --disable-nls --disable-shared --disable-multilib --disable-threads --disable-libatomic --disable-libgomp --disable-libquadmath --disable-libssp --disable-libvtv --disable-libstdcxx --enable-languages=c,c++
+          make -j$(nproc) all-gcc all-target-libgcc
+          make install-gcc install-target-libgcc
+          cd ~/b/glibc
+          echo "rootsbindir=/usr/sbin" > configparms
+          ~/src/glibc-$GLIBC/configure --prefix=/usr --host=$TGT --build=$(gcc -dumpmachine) --enable-kernel=5.4 --with-headers=$SYSROOT/usr/include --disable-nscd --disable-werror libc_cv_slibdir=/usr/lib
+          make -j$(nproc) CXX=
+          make DESTDIR=$SYSROOT CXX= install
+          cd ~/b/gcc2
+          ~/src/gcc-$GCC/configure --target=$TGT --prefix=$PREFIX --with-sysroot=$SYSROOT --enable-default-pie --enable-default-ssp --disable-nls --disable-multilib --enable-threads=posix --enable-shared --enable-languages=c,c++
+          make -j$(nproc)
+          make install-strip
+          cd ~/out
+          tar -cJf delphinus-toolchain.tar.xz delphinus-toolchain
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create toolchain-${{ github.run_number }} ~/out/delphinus-toolchain.tar.xz --repo ${{ github.repository }} --title "toolchain ${{ github.run_number }}" --notes "x86_64-delphinus-linux-gnu glibc toolchain"
