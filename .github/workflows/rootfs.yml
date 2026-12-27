@@ -1,0 +1,94 @@
+name: rootfs
+on: workflow_dispatch
+permissions:
+  contents: write
+env:
+  TGT: x86_64-delphinus-linux-gnu
+  BINUTILS: 2.47
+  GCC: 16.2.0
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential bison flex texinfo gawk m4 xz-utils libgmp-dev libmpfr-dev libmpc-dev libzstd-dev
+      - name: toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --repo $GITHUB_REPOSITORY --limit 100 --json tagName -q '[.[] | select(.tagName | startswith("toolchain-"))][0].tagName')
+          gh release download "$tag" --repo $GITHUB_REPOSITORY --pattern delphinus-toolchain.tar.xz
+          mkdir -p ~/out && tar -xf delphinus-toolchain.tar.xz -C ~/out
+      - name: sources
+        run: |
+          mkdir -p ~/src && cd ~/src
+          get() { curl -fL --retry 3 --connect-timeout 30 -O "$1"; }
+          G=https://mirrors.edge.kernel.org/gnu
+          for p in binutils/binutils-$BINUTILS gcc/gcc-$GCC/gcc-$GCC bash/bash-5.3 coreutils/coreutils-9.7 sed/sed-4.9 grep/grep-3.12 gawk/gawk-5.3.2 findutils/findutils-4.10.0 diffutils/diffutils-3.12 make/make-4.4.1 tar/tar-1.35 gzip/gzip-1.14 patch/patch-2.8 gmp/gmp-6.3.0 mpfr/mpfr-4.2.2 mpc/mpc-1.3.1; do
+            case $p in bash/*|make/*|mpc/*) get $G/$p.tar.gz ;; *) get $G/$p.tar.xz ;; esac
+          done
+          get https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.xz
+          for f in *.tar.*; do tar -xf "$f"; done
+      - name: rootfs base
+        run: |
+          TC=$HOME/out/delphinus-toolchain
+          R=$HOME/rootfs
+          mkdir -p $R/{etc,dev,proc,sys,run,tmp,root,var,usr/{bin,lib,sbin}}
+          cp -a $TC/sysroot/. $R/
+          for d in bin sbin lib; do ln -s usr/$d $R/$d; done
+          ln -s usr/lib $R/lib64
+          ln -s lib $R/usr/lib64
+          cp -a $TC/$TGT/lib64/{libstdc++,libgcc_s}.so* $R/usr/lib/
+          chmod 1777 $R/tmp
+          echo 'root:x:0:0:root:/root:/bin/bash' > $R/etc/passwd
+          echo 'root:x:0:' > $R/etc/group
+          printf 'NAME="Delphinus-OS"\nID=delphinus-os\n' > $R/etc/os-release
+      - name: tools
+        run: |
+          set -e
+          export PATH=$HOME/out/delphinus-toolchain/bin:$PATH
+          R=$HOME/rootfs
+          B=$(gcc -dumpmachine)
+          for p in bash-5.3 coreutils-9.7 sed-4.9 grep-3.12 gawk-5.3.2 findutils-4.10.0 diffutils-3.12 make-4.4.1 tar-1.35 gzip-1.14 patch-2.8 xz-5.8.1; do
+            cd ~/src/$p
+            extra=
+            case $p in
+              bash-*) extra=--without-bash-malloc ;;
+              diffutils-*) extra=gl_cv_func_strcasecmp_works=y ;;
+              make-*) extra=--without-guile ;;
+              gawk-*) sed -i 's/extras//' Makefile.in ;;
+            esac
+            ./configure --prefix=/usr --host=$TGT --build=$B $extra
+            make -j$(nproc)
+            make DESTDIR=$R install
+          done
+          ln -sf bash $R/usr/bin/sh
+      - name: binutils and gcc
+        run: |
+          set -e
+          export PATH=$HOME/out/delphinus-toolchain/bin:$PATH
+          R=$HOME/rootfs
+          B=$(gcc -dumpmachine)
+          mkdir -p ~/b/binutils ~/b/gcc
+          cd ~/b/binutils
+          ~/src/binutils-$BINUTILS/configure --prefix=/usr --build=$B --host=$TGT --disable-nls --disable-shared --disable-gprofng --disable-werror --enable-64-bit-bfd --enable-default-hash-style=gnu
+          make -j$(nproc)
+          make DESTDIR=$R install
+          rm -f $R/usr/lib/lib{bfd,ctf,ctf-nobfd,opcodes,sframe}.{a,la}
+          cd ~/src/gcc-$GCC
+          mv ../gmp-6.3.0 gmp && mv ../mpfr-4.2.2 mpfr && mv ../mpc-1.3.1 mpc
+          cd ~/b/gcc
+          ~/src/gcc-$GCC/configure --build=$B --host=$TGT --target=$TGT --prefix=/usr --with-build-sysroot=$R LDFLAGS_FOR_TARGET=-L$PWD/$TGT/libgcc --enable-default-pie --enable-default-ssp --disable-nls --disable-multilib --disable-bootstrap --disable-libsanitizer --without-zstd --enable-languages=c,c++
+          make -j$(nproc)
+          make DESTDIR=$R install
+          ln -sf gcc $R/usr/bin/cc
+      - name: test
+        run: |
+          sudo chown -R root:root $HOME/rootfs
+          sudo chroot $HOME/rootfs /usr/bin/env -i PATH=/usr/bin /bin/bash -c 'printf "int main(){return 0;}" > /tmp/t.c && gcc /tmp/t.c -o /tmp/t && /tmp/t && rm /tmp/t /tmp/t.c'
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo tar -cJf delphinus-rootfs.tar.xz --numeric-owner -C $HOME/rootfs .
+          gh release create rootfs-${{ github.run_number }} delphinus-rootfs.tar.xz --repo $GITHUB_REPOSITORY --title "rootfs ${{ github.run_number }}" --notes "Delphinus-OS rootfs"
